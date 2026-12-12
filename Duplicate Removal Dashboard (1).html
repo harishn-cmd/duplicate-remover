@@ -1,0 +1,81 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Duplicate Removal Dashboard</title>
+<meta name="claude:search" content="A dashboard that cleans freight rate sheets. Upload an Excel or CSV of trade lanes and it removes duplicate lanes, keeps USD over other currencies, and merges 20GP, 40GP and 40HC rates into one row. It shows a change log and downloads a clean Excel file. A data deduplication tool for freight forwarders.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{--bg:#f3f4f6;--card:#fff;--ink:#0f1b2d;--mute:#5b6676;--line:#dde2ea;--navy:#0b2545;--acc:#e8631c;--ok:#0f7b4f;--bad:#b42318;--soft:#fdeee5;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d1420;--card:#152031;--ink:#e8edf4;--mute:#9aa6b8;--line:#26354b;--navy:#08182e;--ok:#3ccf8e;--bad:#ff8a80;--soft:#3a2418;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0d1420;--card:#152031;--ink:#e8edf4;--mute:#9aa6b8;--line:#26354b;--navy:#08182e;--ok:#3ccf8e;--bad:#ff8a80;--soft:#3a2418;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif}
+header{background:var(--navy);color:#fff;padding:18px 22px;border-bottom:3px solid var(--acc)}header h1{margin:0;font-size:20px}header p{margin:4px 0 0;opacity:.8;font-size:13px}
+main{max-width:1300px;margin:0 auto;padding:18px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);padding:8px 14px;border-radius:7px;font:inherit;font-weight:600;cursor:pointer}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}.btn:disabled{opacity:.45;cursor:default}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}.stat b{display:block;font-size:22px}.stat span{color:var(--mute);font-size:12px}
+.rules li{margin:3px 0}.mute{color:var(--mute)}.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}.tabs .btn[aria-pressed=true]{background:var(--navy);color:#fff;border-color:var(--navy)}
+.wrap{overflow-x:auto;max-height:60vh;overflow-y:auto;border:1px solid var(--line);border-radius:8px}table{border-collapse:collapse;width:100%;font-size:12.5px}
+th{position:sticky;top:0;background:var(--navy);color:#fff;text-align:left;padding:7px 9px;white-space:nowrap}td{padding:6px 9px;border-top:1px solid var(--line);white-space:nowrap}
+td.n{text-align:right;font-family:ui-monospace,Consolas,monospace}.tag{font-size:11px;font-weight:700;padding:2px 7px;border-radius:20px;background:var(--soft);color:var(--acc)}.tag.r{color:var(--bad)}.tag.g{color:var(--ok);background:transparent;border:1px solid var(--ok)}
+input[type=search]{padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink);font:inherit;min-width:240px}#msg{font-weight:600;color:var(--acc)}
+</style></head><body>
+<header><h1>Duplicate Removal Dashboard</h1><p>Upload a rate sheet → duplicates removed, USD kept, load-type rates merged into one row → download the clean file.</p></header>
+<main>
+<div class="card"><div class="row"><label class="btn p">Upload rate sheet (.xlsx / .csv)<input id="file" type="file" accept=".xlsx,.xls,.csv" hidden></label>
+<button class="btn" id="dl" disabled>Download clean Excel</button><span id="msg"></span></div>
+<ul class="rules mute"><li><b>Same trade lane</b> = every column matches except the rate columns and Currency (spaces, capitals and FALSE/blank are ignored).</li>
+<li><b>Rule 1 · Currency:</b> if a lane has USD and another currency (CNY, JPY…), the non-USD rows are removed.</li>
+<li><b>Rule 2 · Merge:</b> rows of the same lane and currency are combined into one row, taking each load-type rate (20GP, 40GP, 40HC…) from whichever row has it.</li>
+<li><b>Rule 3 · Higher rate:</b> if rows of the same lane and currency give <b>different</b> amounts for a load type, the <b>higher</b> amount goes into the output and the lane is marked “Higher kept”.</li></ul>
+<div id="cols" class="mute"></div></div>
+<div class="stats" id="stats"></div>
+<div class="card" id="out" hidden><div class="tabs"><button class="btn" data-t="clean" aria-pressed="true">Clean output</button><button class="btn" data-t="log" aria-pressed="false">Change log</button><input type="search" id="q" placeholder="Search location, port, currency…"></div><div class="wrap" id="tbl"></div><p class="mute" id="note"></p></div>
+</main>
+<script>
+const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let RES=null,TAB='clean',DL=null,NAME='rates';
+try{window.claude?.use?.('downloads')?.then(x=>{DL=x;}).catch(()=>{});}catch(e){}
+const isRate=h=>/(^|\D)(20|40|45)\s*'?\s*(GP|HC|HQ|DV|NR|RF|OT|FR)?\b|\brate\b/i.test(h)&&!/curr/i.test(h);
+const blank=v=>v==null||String(v).trim()===''||/^false$/i.test(String(v).trim());
+const num=v=>{const s=String(v??'').replace(/,/g,'').trim();return s!==''&&!isNaN(s)?+s:null;};
+// Core: group lanes, prefer USD, merge load-type columns
+function dedupe(rows){const H=rows[0].map(h=>String(h??'').trim()),body=rows.slice(1).filter(r=>r.some(v=>!blank(v)));
+  const ci=H.findIndex(h=>/curr/i.test(h)),ri=H.map((h,i)=>i).filter(i=>i!==ci&&isRate(H[i])),ki=H.map((h,i)=>i).filter(i=>i!==ci&&!ri.includes(i));
+  if(ci<0||!ri.length)throw new Error('Could not find a Currency column and rate columns (e.g. 20GP, 40GP, 40HC) in the header row.');
+  const key=r=>ki.map(i=>blank(r[i])?'':String(r[i]).trim().replace(/\s+/g,' ').toUpperCase()).join('|');
+  const G=new Map();body.forEach((r,n)=>{const k=key(r);if(!G.has(k))G.set(k,[]);G.get(k).push({r,line:n+2});});
+  const clean=[],log=[];let curDrop=0,merged=0,conf=0;
+  for(const g of G.values()){const cur=x=>String(x.r[ci]??'').trim().toUpperCase();const curs=[...new Set(g.map(cur))];
+    let keep=g;if(curs.length>1){const pick=curs.includes('USD')?'USD':curs[0];keep=g.filter(x=>cur(x)===pick);
+      g.filter(x=>cur(x)!==pick).forEach(x=>{curDrop++;log.push({act:'Currency removed',why:`${cur(x)||'blank'} row removed, lane kept in ${pick}${pick==='USD'?'':' (no USD row; kept first currency)'}`,x});});}
+    const out=[...keep[0].r];let flag='';
+    ri.forEach(i=>{const vals=keep.map(x=>x.r[i]).filter(v=>!blank(v)),nz=vals.filter(v=>num(v)!==0);
+      const uniq=[...new Set(nz.map(v=>num(v)??String(v).trim()))];const hi=nz.filter(v=>num(v)!=null).sort((a,b)=>num(b)-num(a))[0];out[i]=hi??nz[0]??vals[0]??'';
+      if(uniq.length>1){conf++;flag='Review';log.push({act:'Conflict',why:`${H[i]} had ${uniq.join(' / ')}, kept ${num(out[i])??out[i]}`,x:keep[0]});}
+      if(num(out[i])!=null)out[i]=num(out[i]);});
+    if(keep.length>1){merged+=keep.length-1;log.push({act:'Merged',why:`${keep.length} rows (lines ${keep.map(x=>x.line).join(', ')}) combined into one`,x:keep[0]});}
+    clean.push({r:out,flag,line:keep[0].line});}
+  return {H,ci,ri,ki,clean,log,inRows:body.length,curDrop,merged,conf};}
+function show(){if(!RES)return;const {H,ri}=RES,q=$('q').value.trim().toUpperCase(),hit=r=>!q||r.join(' ').toUpperCase().includes(q);
+  let html,n;if(TAB==='clean'){const L=RES.clean.filter(x=>hit(x.r));n=L.length;
+    html=`<table><tr>${H.map(h=>`<th>${esc(h)}</th>`).join('')}<th>Check</th></tr>${L.slice(0,500).map(x=>`<tr>${x.r.map((v,i)=>`<td class="${ri.includes(i)?'n':''}">${esc(blank(v)?'':typeof v==='number'?v.toLocaleString('en-US'):v)}</td>`).join('')}<td>${x.flag?'<span class="tag r">Higher kept</span>':'<span class="tag g">OK</span>'}</td></tr>`).join('')}</table>`;}
+  else{const L=RES.log.filter(e=>hit([e.act,e.why,...e.x.r]));n=L.length;const k=RES.ki.slice(0,4);
+    html=`<table><tr><th>Action</th><th>Detail</th><th>Sheet line</th>${k.map(i=>`<th>${esc(H[i])}</th>`).join('')}<th>${esc(H[RES.ci])}</th></tr>${L.slice(0,500).map(e=>`<tr><td><span class="tag ${e.act==='Conflict'?'r':''}">${e.act}</span></td><td>${esc(e.why)}</td><td class="n">${e.x.line}</td>${k.map(i=>`<td>${esc(blank(e.x.r[i])?'':e.x.r[i])}</td>`).join('')}<td>${esc(e.x.r[RES.ci])}</td></tr>`).join('')}</table>`;}
+  $('tbl').innerHTML=html;$('note').textContent=n>500?`Showing 500 of ${n} rows — the download has them all.`:`${n} row${n===1?'':'s'}`;}
+function stats(){const s=[[RES.inRows,'Rows uploaded'],[RES.clean.length,'Rows in clean output'],[RES.curDrop,'Non-USD duplicates removed'],[RES.merged,'Rows merged into lanes'],[RES.conf,'Rate differences (higher kept)']];
+  $('stats').innerHTML=s.map(([v,l])=>`<div class="stat"><b>${v.toLocaleString('en-US')}</b><span>${l}</span></div>`).join('');
+  $('cols').innerHTML=`Detected · lane columns: <b>${esc(RES.ki.map(i=>RES.H[i]).join(', '))}</b> · rate columns: <b>${esc(RES.ri.map(i=>RES.H[i]).join(', '))}</b> · currency: <b>${esc(RES.H[RES.ci])}</b>`;}
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;$('msg').textContent='Processing…';
+  try{const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}),rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:false,defval:''});
+    RES=dedupe(rows);NAME=f.name.replace(/\.\w+$/,'');stats();show();$('out').hidden=false;$('dl').disabled=false;$('msg').textContent=`Done: ${RES.inRows} rows → ${RES.clean.length} unique lanes.`;}
+  catch(err){$('msg').textContent='Could not read this file: '+err.message;}e.target.value='';};
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{TAB=b.dataset.t;document.querySelectorAll('[data-t]').forEach(x=>x.setAttribute('aria-pressed',x===b));show();});
+$('q').oninput=show;
+$('dl').onclick=()=>{const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([RES.H,...RES.clean.map(x=>x.r.map(v=>blank(v)?'':v))]),'Clean output');
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([['Action','Detail','Sheet line',...RES.H],...RES.log.map(e=>[e.act,e.why,e.x.line,...e.x.r])]),'Change log');
+  const fn=`${NAME}_no_duplicates.xlsx`;if(DL){const b=new Blob([XLSX.write(wb,{type:'array',bookType:'xlsx'})],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+    DL.save({filename:fn,data:b}).then(()=>$('msg').textContent='Clean file saved.').catch(e=>$('msg').textContent=e?.code==='declined'?'Download cancelled.':'Could not save ('+(e?.code||'error')+').');}
+  else{XLSX.writeFile(wb,fn);$('msg').textContent='Clean file saved.';}};
+</script></body></html>
